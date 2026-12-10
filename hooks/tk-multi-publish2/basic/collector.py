@@ -21,6 +21,10 @@ HookBaseClass = sgtk.get_hook_baseclass()
 
 
 SESSION_PUBLISHED_TYPE = "Toon Boom Harmony Project File"
+TEMPLATE_PUBLISHED_TYPE = "Toon Boom Harmony Template"
+
+# folder, beside the .xstage file, holding the .tpl folders to publish
+TEMPLATES_FOLDER_NAME = "created-templates"
 
 
 class HarmonySessionCollector(HookBaseClass):
@@ -82,6 +86,9 @@ class HarmonySessionCollector(HookBaseClass):
 
         # create an item representing the current Toon Boom Harmony session
         item = self.collect_current_harmony_session(settings, parent_item)
+
+        # one child item per .tpl folder found beside the .xstage file
+        self.collect_harmony_templates(item)
 
     def get_export_path(self, settings):
         publisher = self.parent
@@ -166,3 +173,59 @@ class HarmonySessionCollector(HookBaseClass):
         self.logger.info("Collected current Toon Boom Harmony session")
 
         return session_item
+
+    def collect_harmony_templates(self, session_item):
+        """
+        Creates one item for each .tpl folder found in the "created-templates"
+        folder that lives beside the current .xstage file, skipping any
+        template whose name is already published.
+
+        :param session_item: Session item the template items are parented to
+        """
+
+        engine = sgtk.platform.current_engine()
+        path = engine.app.get_current_project_path()
+        if not path:
+            return
+
+        project_folder = path if os.path.isdir(path) else os.path.dirname(path)
+        templates_folder = os.path.join(project_folder, TEMPLATES_FOLDER_NAME)
+
+        if not os.path.isdir(templates_folder):
+            self.logger.debug("No templates folder found at: %s" % templates_folder)
+            return
+
+        context = engine.context
+        filters = [
+            ["project", "is", context.project],
+            ["published_file_type.PublishedFileType.code", "is", TEMPLATE_PUBLISHED_TYPE],
+        ]
+        if context.entity:
+            filters.append(["entity", "is", context.entity])
+
+        existing_publishes = engine.shotgun.find("PublishedFile", filters, ["name"])
+        published_names = {p["name"] for p in existing_publishes if p.get("name")}
+
+        icon_path = os.path.join(self.disk_location, os.pardir, "icons", "session.png")
+
+        for name in sorted(os.listdir(templates_folder), key=lambda n: n.lower()):
+            tpl_path = os.path.join(templates_folder, name)
+
+            # a Harmony .tpl is a folder, not a file
+            if not name.lower().endswith(".tpl") or not os.path.isdir(tpl_path):
+                continue
+
+            if name in published_names:
+                self.logger.debug(
+                    "Skipping already-published Harmony template: %s" % name
+                )
+                continue
+
+            item = session_item.create_item(
+                "harmony.template", "Harmony Template", name
+            )
+            item.set_icon_from_path(icon_path)
+            item.properties["tpl_source_path"] = tpl_path
+            item.properties["publish_type"] = TEMPLATE_PUBLISHED_TYPE
+
+            self.logger.info("Collected Harmony template: %s" % name)

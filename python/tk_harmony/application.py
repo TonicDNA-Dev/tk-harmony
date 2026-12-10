@@ -431,6 +431,9 @@ class Application(QTcpSocketClient):
         if action == "movie":
             result = self.send_command("IMPORT_CLIP", path=path)
 
+        if action == "tpl":
+            result = self.send_command("IMPORT_TPL", path=path)
+
         return result
 
     def get_nodes_of_type(self, node_types):

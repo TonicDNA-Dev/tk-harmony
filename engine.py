@@ -283,24 +283,16 @@ class HarmonyEngine(Engine):
             },
         )
 
-    def __is_shot_context(self):
-        entity = self.context.entity
-        return bool(entity and entity.get("type") == "Shot")
-
     def __register_create_tpl_command(self):
         """
-        Registers the "Create TPL" command, only available in a Shot context.
+        Registers the "Create TPL" command.
         """
-        if not self.__is_shot_context():
-            return
-
         self.register_command(
             "Create TPL",
             self.__create_tpl,
             {
                 "short_name": "create_tpl",
-                "description": "Creates a TPL from the selection in the scene's 'new templates' folder.",
-                "enable_callback": self.__is_shot_context,
+                "description": "Creates a TPL from the selection in the scene's 'created-templates' folder.",
             },
         )
 
@@ -315,7 +307,7 @@ class HarmonyEngine(Engine):
             name = name[:-4].strip(" .")
         return name
 
-    def __prompt_tpl_options(self, name, start_frame, end_frame, max_frame):
+    def __prompt_tpl_options(self, name, start_frame, end_frame, max_frame, scene_name=""):
         """
         Asks the user for the template name and the frame range to include.
 
@@ -330,6 +322,22 @@ class HarmonyEngine(Engine):
 
         name_edit = QtGui.QLineEdit(name, dlg)
         name_edit.selectAll()
+
+        use_scene_name_cb = QtGui.QCheckBox("Use Scene Name", dlg)
+        previous_name = [name]
+
+        def _on_use_scene_name_toggled(checked):
+            if checked:
+                previous_name[0] = name_edit.text()
+                name_edit.setText(scene_name)
+                name_edit.setEnabled(False)
+            else:
+                name_edit.setEnabled(True)
+                name_edit.setText(previous_name[0])
+                name_edit.selectAll()
+                name_edit.setFocus()
+
+        use_scene_name_cb.toggled.connect(_on_use_scene_name_toggled)
 
         start_spin = QtGui.QSpinBox(dlg)
         end_spin = QtGui.QSpinBox(dlg)
@@ -352,13 +360,16 @@ class HarmonyEngine(Engine):
 
         layout = QtGui.QFormLayout(dlg)
         layout.addRow("Template name:", name_edit)
+        layout.addRow("", use_scene_name_cb)
         layout.addRow("Start frame:", start_spin)
         layout.addRow("End frame:", end_spin)
         layout.addRow(buttons)
 
         if dlg.exec_() != QtGui.QDialog.Accepted:
             return None
-        return name_edit.text(), start_spin.value(), end_spin.value()
+
+        final_name = scene_name if use_scene_name_cb.isChecked() else name_edit.text()
+        return final_name, start_spin.value(), end_spin.value()
 
     def __create_tpl(self):
         """
@@ -391,9 +402,17 @@ class HarmonyEngine(Engine):
 
             entity = self.context.entity
             name = entity.get("name", "") if entity else ""
+            current_path = self._dcc_app.get_current_project_path()
+            scene_name = (
+                ""
+                if not current_path or current_path == "Unknown"
+                else os.path.splitext(os.path.basename(current_path))[0]
+            )
 
             while True:
-                options = self.__prompt_tpl_options(name, start_frame, end_frame, scene_frames)
+                options = self.__prompt_tpl_options(
+                    name, start_frame, end_frame, scene_frames, scene_name=scene_name
+                )
                 if options is None:
                     return
 
@@ -407,6 +426,7 @@ class HarmonyEngine(Engine):
                     break
 
             result = self._dcc_app.create_tpl(name, start_frame, end_frame)
+        
         except Exception:
             self.logger.error("Create TPL failed:\n%s" % traceback.format_exc())
             self.show_error("Create TPL failed. See the log for details.")

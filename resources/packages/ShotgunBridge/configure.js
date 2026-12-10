@@ -1297,6 +1297,17 @@ function Engine()
         return read_node;
     }
 
+    self.import_tpl = function(data)
+    {
+        scene.beginUndoRedoAccum("Import Tpl");
+        var path = data.path;
+        var group = data.group || node.root();
+        var insert_frame = data.insert_frame || frame.current();
+        copyPaste.pasteTemplateIntoGroup(path, group, insert_frame);
+        scene.endUndoRedoAccum();
+        return true;
+    }
+
     self.get_node_metadata = function(data)
     {
         var node = data.node;
@@ -1438,6 +1449,7 @@ function Engine()
         self.registerCallback("IMPORT_DRAWING",      self.import_drawing);
         self.registerCallback("IMPORT_AUDIO",        self.import_audio);
         self.registerCallback("IMPORT_CLIP",         self.import_clip);
+        self.registerCallback("IMPORT_TPL", self.import_tpl);
 
         // metadata
         self.registerCallback("GET_NODE_METADATA",   self.get_node_metadata);
