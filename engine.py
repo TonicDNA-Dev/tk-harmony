@@ -18,6 +18,7 @@ import sys
 import time
 import inspect
 import logging
+import re
 import traceback
 
 from functools import wraps, partial
@@ -282,6 +283,142 @@ class HarmonyEngine(Engine):
             },
         )
 
+    def __is_shot_context(self):
+        entity = self.context.entity
+        return bool(entity and entity.get("type") == "Shot")
+
+    def __register_create_tpl_command(self):
+        """
+        Registers the "Create TPL" command, only available in a Shot context.
+        """
+        if not self.__is_shot_context():
+            return
+
+        self.register_command(
+            "Create TPL",
+            self.__create_tpl,
+            {
+                "short_name": "create_tpl",
+                "description": "Creates a TPL from the selection in the scene's 'new templates' folder.",
+                "enable_callback": self.__is_shot_context,
+            },
+        )
+
+    @staticmethod
+    def _clean_tpl_name(name):
+        """
+        Strips characters that are not safe in a folder name, as well as a
+        '.tpl' extension if the user typed one.
+        """
+        name = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "").strip(" .")
+        if name.lower().endswith(".tpl"):
+            name = name[:-4].strip(" .")
+        return name
+
+    def __prompt_tpl_options(self, name, start_frame, end_frame, max_frame):
+        """
+        Asks the user for the template name and the frame range to include.
+
+        :returns: (name, start_frame, end_frame), or None if cancelled.
+        """
+        from sgtk.platform.qt import QtGui, QtCore
+
+        dlg = QtGui.QDialog(self._qt_app_central_widget)
+        dlg.setWindowTitle("Create TPL")
+        dlg.setWindowFlags(dlg.windowFlags() | QtCore.Qt.WindowStaysOnTopHint)
+        dlg.setMinimumWidth(320)
+
+        name_edit = QtGui.QLineEdit(name, dlg)
+        name_edit.selectAll()
+
+        start_spin = QtGui.QSpinBox(dlg)
+        end_spin = QtGui.QSpinBox(dlg)
+        for spin in (start_spin, end_spin):
+            spin.setRange(1, max_frame)
+        start_spin.setValue(start_frame)
+        end_spin.setValue(end_frame)
+
+        # keep the range valid: start can't pass end, and end can't precede start
+        end_spin.setMinimum(start_spin.value())
+        start_spin.setMaximum(end_spin.value())
+        start_spin.valueChanged.connect(end_spin.setMinimum)
+        end_spin.valueChanged.connect(start_spin.setMaximum)
+
+        buttons = QtGui.QDialogButtonBox(
+            QtGui.QDialogButtonBox.Ok | QtGui.QDialogButtonBox.Cancel
+        )
+        buttons.accepted.connect(dlg.accept)
+        buttons.rejected.connect(dlg.reject)
+
+        layout = QtGui.QFormLayout(dlg)
+        layout.addRow("Template name:", name_edit)
+        layout.addRow("Start frame:", start_spin)
+        layout.addRow("End frame:", end_spin)
+        layout.addRow(buttons)
+
+        if dlg.exec_() != QtGui.QDialog.Accepted:
+            return None
+        return name_edit.text(), start_spin.value(), end_spin.value()
+
+    def __create_tpl(self):
+        """
+        Prompts for a name and frame range and creates a TPL from the current
+        selection in the scene's 'new templates' folder.
+        """
+        try:
+            # fail early, before bothering the user with the prompt
+            info = self._dcc_app.get_selection_info()
+            if not info:
+                self.show_error("Could not read the current selection from Harmony.")
+                return
+
+            if info.get("node_count", 0) < 1:
+                self.show_warning(
+                    "No nodes are selected.\nSelect the nodes to include in the template."
+                )
+                return
+
+            # default to the selected frame range, or the whole scene if the
+            # selection has none.
+            scene_frames = max(int(info.get("scene_frames") or 1), 1)
+            if info.get("has_range") and info.get("num_frames"):
+                start_frame = int(info["start_frame"])
+                end_frame = start_frame + int(info["num_frames"]) - 1
+            else:
+                start_frame, end_frame = 1, scene_frames
+            start_frame = min(max(start_frame, 1), scene_frames)
+            end_frame = min(max(end_frame, start_frame), scene_frames)
+
+            entity = self.context.entity
+            name = entity.get("name", "") if entity else ""
+
+            while True:
+                options = self.__prompt_tpl_options(name, start_frame, end_frame, scene_frames)
+                if options is None:
+                    return
+
+                name, start_frame, end_frame = options
+                name = self._clean_tpl_name(name)
+                if not name:
+                    self.show_warning("Please enter a valid template name.")
+                elif self._dcc_app.tpl_exists(name):
+                    self.show_warning("A template named '%s' already exists." % name)
+                else:
+                    break
+
+            result = self._dcc_app.create_tpl(name, start_frame, end_frame)
+        except Exception:
+            self.logger.error("Create TPL failed:\n%s" % traceback.format_exc())
+            self.show_error("Create TPL failed. See the log for details.")
+            return
+
+        if result["success"]:
+            self.logger.info("Template created: %s" % result["path"])
+            self.show_info("Template created:\n%s" % result["path"])
+        else:
+            self.logger.error("Create TPL failed: %s" % result["error"])
+            self.show_error("Failed to create the template.\n%s" % result["error"])
+
     def reload_command(self, *args, **kwargs):
         """
         We inform the Harmony engine that we are about to restart the engine,
@@ -516,6 +653,7 @@ class HarmonyEngine(Engine):
 
         # for some reason this engine command get's lost so we add it back
         self.__register_reload_command()
+        self.__register_create_tpl_command()
 
         # Run a series of app instance commands at startup.
         self._run_app_instance_commands()
@@ -564,6 +702,7 @@ class HarmonyEngine(Engine):
         # a context is changed
         self.__register_open_log_folder_command()
         self.__register_reload_command()
+        self.__register_create_tpl_command()
 
         if self.get_setting("automatic_context_switch", True):
             # finally create the menu with the new context if needed

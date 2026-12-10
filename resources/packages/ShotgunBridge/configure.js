@@ -1047,6 +1047,103 @@ function Engine()
         return scene.isDirty();
     }
 
+    // ------------------------------------------------------------------------
+    // Templates (TPL)
+    // ------------------------------------------------------------------------
+    // Describes the current selection so the python side can pre-fill its
+    // prompt: how many nodes are selected, the selected frame range (if any)
+    // and how many frames the scene has. Frames are 1 based.
+    self.get_selection_info = function(data)
+    {
+        return {
+            "node_count": selection.numberOfNodesSelected(),
+            "has_range": selection.isSelectionRange(),
+            "start_frame": selection.startFrame(),
+            "num_frames": selection.numberOfFrames(),
+            "scene_frames": frame.numberOf()
+        };
+    }
+
+    // Creates a TPL out of the current node selection, the same operation as
+    // Harmony's own "Create Template", but writing it to the folder we are
+    // given instead of the library.
+    // If start_frame and end_frame (1 based, inclusive) are given, the
+    // selection's frame range is set to them for the export and the user's
+    // own frame selection is put back afterwards.
+    // Always returns an object so the python side gets a reply to inspect:
+    //     {"success": bool, "path": string, "error": string}
+    self.create_tpl = function(data)
+    {
+        var folder = data.folder;
+        var name = data.name;
+        var tpl_path = folder + "/" + name + ".tpl";
+
+        var start_frame = data.start_frame;
+        var end_frame = data.end_frame;
+        var set_range = (start_frame != null && end_frame != null);
+
+        // which stage we are at, so an error can say where it came from
+        var step = "reading the request";
+        MessageLog.trace("SceneOperations: create_tpl - request | folder='" + folder +
+                         "' name='" + name + "' start_frame=" + start_frame +
+                         " end_frame=" + end_frame);
+
+        // remember the user's frame selection so we can restore it
+        var had_range = selection.isSelectionRange();
+        var prev_start = selection.startFrame();
+        var prev_length = selection.numberOfFrames();
+
+        try
+        {
+            step = "checking the selection";
+            if (selection.numberOfNodesSelected() < 1)
+            {
+                return {"success": false, "path": "",
+                        "error": "No nodes are selected."};
+            }
+
+            if (set_range)
+            {
+                if (start_frame < 1 || end_frame < start_frame || end_frame > frame.numberOf())
+                {
+                    return {"success": false, "path": "",
+                            "error": "Invalid frame range: " + start_frame + " - " + end_frame};
+                }
+                step = "setting the frame range";
+                selection.setSelectionFrameRange(start_frame, end_frame - start_frame + 1);
+            }
+
+            // the folder is created by the python side, which can report the
+            // exact OS error, so it already exists by now. Harmony does not
+            // create missing parent folders for us.
+            step = "creating the template";
+            var created = copyPaste.createTemplateFromSelection(name, folder);
+
+            // per the docs an empty string means no template file was created
+            // (nothing selected, invalid path or an IO error).
+            if (!created)
+            {
+                return {"success": false, "path": "",
+                        "error": "Harmony did not create the template. Nothing selected, " +
+                                 "invalid path or IO error. Folder: '" + folder + "'"};
+            }
+
+            return {"success": true, "path": String(created), "error": ""};
+        }
+        catch (err)
+        {
+            self.log_exception(err);
+            return {"success": false, "path": "",
+                    "error": "Failed while " + step + " (folder='" + folder +
+                             "', name='" + name + "'): " + String(err)};
+        }
+        finally
+        {
+            if (set_range && had_range)
+                selection.setSelectionFrameRange(prev_start, prev_length);
+        }
+    }
+
     self.close_project = function(data)
     {
         // we do not really close the project, but open the startup one
@@ -1316,6 +1413,8 @@ function Engine()
         self.registerCallback("SAVE_NEW_VERSION",             self.save_new_version);
         self.registerCallback("SAVE_NEW_VERSION_ACTION", self.save_new_version_action);
         self.registerCallback("NEEDS_SAVING",           self.needs_saving_project);
+        self.registerCallback("GET_SELECTION_INFO",     self.get_selection_info);
+        self.registerCallback("CREATE_TPL",             self.create_tpl);
         self.registerCallback("CLOSE_PROJECT",          self.close_project);
         self.registerCallback("EXECUTE_STATEMENT",      self.execute_statement);
         self.registerCallback("EXTRACT_THUMBNAIL",      self.extract_thumbnail);

@@ -17,6 +17,11 @@ __author__ = "Diego Garcia Huerta"
 __contact__ = "https://www.linkedin.com/in/diegogh/"
 
 
+# Name of the folder, alongside the other scene folders (elements, frames...),
+# where the TPLs created from the Shotgun menu are written to.
+TPL_FOLDER_NAME = "created-templates"
+
+
 class Application(QTcpSocketClient):
     def __init__(self, engine, parent=None, host=None, port=None):
         super(Application, self).__init__(parent=parent, host=host, port=port)
@@ -103,6 +108,105 @@ class Application(QTcpSocketClient):
 
     def extract_thumbnail(self, filename):
         result = self.send_and_receive_command("EXTRACT_THUMBNAIL", path=filename)
+        return result
+
+    # templates
+    def get_tpl_folder(self):
+        """
+        Returns the "new templates" folder of the current scene.
+        """
+        project_path = self.get_current_project_path()
+        if not project_path or project_path == "Unknown":
+            raise Exception("Could not determine the current Harmony scene folder.")
+
+        scene_folder = os.path.dirname(project_path)
+        return normpath(os.path.join(scene_folder, TPL_FOLDER_NAME))
+
+    def tpl_exists(self, name):
+        return os.path.exists("%s/%s.tpl" % (self.get_tpl_folder(), name))
+
+    def get_selection_info(self):
+        """
+        Returns a dict describing the current selection (node_count, has_range,
+        start_frame, num_frames, scene_frames), or None if Harmony did not
+        answer.
+        """
+        return self.send_and_receive_command("GET_SELECTION_INFO")
+
+    def create_tpl(self, name, start_frame=None, end_frame=None):
+        """
+        Creates a TPL out of the current node selection in the scene's
+        "new templates" folder.
+
+        :param start_frame: first frame to include (1 based), or None to use
+                            the selection as it is.
+        :param end_frame: last frame to include (inclusive).
+        :returns: dict with the keys success (bool), path and error (str).
+        """
+        folder = self.get_tpl_folder()
+        tpl_path = "%s/%s.tpl" % (folder, name)
+        self.engine.logger.debug("create_tpl | folder: %s | name: %s" % (folder, name))
+
+        # Harmony does not create missing parent folders, so make sure the
+        # "new templates" folder exists before asking for the export.
+        try:
+            if not os.path.isdir(folder):
+                os.makedirs(folder)
+        except OSError as e:
+            return {
+                "success": False,
+                "path": "",
+                "error": "Could not create the folder '%s': %s" % (folder, e),
+            }
+
+        result = self.send_and_receive_command(
+            "CREATE_TPL",
+            folder=folder,
+            name=name,
+            start_frame=start_frame,
+            end_frame=end_frame,
+        )
+
+        if result is None:
+            # Harmony did not answer within the client's read window, which a
+            # large export can exceed. The export keeps going on the Harmony
+            # side, so see what actually ended up on disk.
+            self.engine.logger.warning("No reply from Harmony for CREATE_TPL, checking disk.")
+            if os.path.isdir(tpl_path):
+                return {"success": True, "path": tpl_path, "error": ""}
+            return {
+                "success": False,
+                "path": "",
+                "error": "Harmony did not answer in time and no template was found.",
+            }
+
+        if not isinstance(result, dict) or not result.get("success"):
+            error = result.get("error") if isinstance(result, dict) else str(result)
+            return {"success": False, "path": "", "error": error or "Unknown error."}
+
+        # A TPL is a folder ("<name>.tpl") rather than a single file. Harmony
+        # reports it by name only (e.g. "sh010.tpl") instead of the full path
+        # its docs promise, so resolve whatever it gave us against the folder
+        # we asked it to write to, and fall back to the path we expected.
+        reported = result.get("path") or ""
+        candidates = []
+        if reported:
+            if os.path.isabs(reported):
+                candidates.append(reported)
+            else:
+                candidates.append(os.path.join(folder, os.path.basename(reported)))
+        candidates.append(tpl_path)
+
+        created_path = next((p for p in candidates if os.path.isdir(p)), None)
+        if created_path is None:
+            return {
+                "success": False,
+                "path": "",
+                "error": "Harmony reported success (%r) but no template folder was found. "
+                "Looked in: %s" % (reported, ", ".join(candidates)),
+            }
+
+        result["path"] = normpath(created_path)
         return result
 
     # file management
