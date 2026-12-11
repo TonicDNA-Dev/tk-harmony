@@ -1,12 +1,17 @@
 """
-Publish plugin for Toon Boom Harmony templates (.tpl folders), with tagging.
+Publish plugin for Toon Boom Harmony templates (.tpl folders), with Asset task selection.
 
 Hook setting::
 
     hook: "{self}/publish_file.py:{engine}/tk-multi-publish2/basic/publish_tpl.py"
+
+Plugin settings::
+
+    Asset ID: 1234    # Asset whose tasks can be published to
 """
 
 import os
+import re
 import shutil
 
 import sgtk
@@ -15,10 +20,12 @@ from sgtk.platform.qt import QtCore, QtGui
 
 HookBaseClass = sgtk.get_hook_baseclass()
 
+ASSET_TPL_PUBLISH_TEMPLATE = "harmony_asset_tpl_publish"
+
 
 class HarmonyTemplatePublishPlugin(HookBaseClass):
     """
-    Publishes a single Harmony .tpl folder and tags the resulting PublishedFile.
+    Publishes a single Harmony .tpl folder to a task on the configured Asset.
     """
 
     @property
@@ -30,7 +37,7 @@ class HarmonyTemplatePublishPlugin(HookBaseClass):
         return (
             "Publishes this <b>.tpl</b> folder to Flow Production Tracking. If a "
             "publish template is configured, the folder is copied there first. "
-            "Select this task to add tags."
+            "Select this item to choose a task."
         )
 
     @property
@@ -41,13 +48,25 @@ class HarmonyTemplatePublishPlugin(HookBaseClass):
                 "Publish Template": {
                     "type": "template",
                     "default": None,
-                    "description": "Template path for published .tpl folders. "
-                    "If not set, the folder is published in place.",
+                    "description": "Fallback template path for published .tpl folders "
+                    "when not using harmony_asset_tpl_publish. If not set, the "
+                    "folder is published in place.",
                 },
-                "Tags": {
-                    "type": "list",
-                    "default": [],
-                    "description": "Names of the tags to apply to the publish.",
+                "Asset ID": {
+                    "type": "int",
+                    "default": 0,
+                    "description": "ID of the Asset whose tasks can be "
+                    "published to.",
+                },
+                "task_id": {
+                    "type": "int",
+                    "default": 0,
+                    "description": "Selected existing Task ID (set by the UI).",
+                },
+                "task_name": {
+                    "type": "str",
+                    "default": "",
+                    "description": "Selected Task name (set by the UI).",
                 },
             }
         )
@@ -66,121 +85,189 @@ class HarmonyTemplatePublishPlugin(HookBaseClass):
         widget = QtGui.QWidget(parent)
         layout = QtGui.QVBoxLayout(widget)
 
-        layout.addWidget(QtGui.QLabel("Tags", widget))
+        widget.title = QtGui.QLabel("Task", widget)
+        layout.addWidget(widget.title)
 
-        widget.tag_list = QtGui.QListWidget(widget)
-        layout.addWidget(widget.tag_list)
+        widget.task_list = QtGui.QListWidget(widget)
+        widget.task_list.setSelectionMode(QtGui.QAbstractItemView.SingleSelection)
+        layout.addWidget(widget.task_list)
 
         row = QtGui.QHBoxLayout()
-        widget.new_tag = QtGui.QLineEdit(widget)
-        widget.new_tag.setPlaceholderText("New tag name")
-        add_button = QtGui.QPushButton("Add tag", widget)
-        add_button.setAutoDefault(False)
-        row.addWidget(widget.new_tag)
-        row.addWidget(add_button)
+        widget.new_task = QtGui.QLineEdit(widget)
+        widget.new_task.setPlaceholderText("New task name")
+        widget.add_button = QtGui.QPushButton("Add task", widget)
+        widget.add_button.setAutoDefault(False)
+        row.addWidget(widget.new_task)
+        row.addWidget(widget.add_button)
         layout.addLayout(row)
 
-        widget.hint = QtGui.QLabel(widget)
+        widget.hint = QtGui.QLabel("", widget)
         widget.hint.setWordWrap(True)
         layout.addWidget(widget.hint)
 
-        # True once the user changes something, so that merely selecting
-        # several templates never overwrites their individual tags
-        widget.tags_dirty = False
+        widget.selected_id = 0
+        widget.selected_name = ""
+        widget._changed = False
+        widget._updating = False
 
-        try:
-            tags = self.parent.shotgun.find(
-                "Tag",
-                [["sg_subtag", "is", "VFX"]],
-                ["name", "sg_subtag"],
-                order=[{"field_name": "name", "direction": "asc"}],
-            )
-        except Exception as e:
-            self.logger.warning("Could not load existing tags: %s" % e)
-            tags = []
-
-        for tag in tags:
-            if tag.get("name"):
-                self._add_tag_row(widget, tag["name"], checked=False)
-
-        def mark_dirty(*args):
-            widget.tags_dirty = True
-
-        widget.tag_list.itemChanged.connect(mark_dirty)
-        add_button.clicked.connect(lambda *args: self._add_typed_tag(widget))
-        widget.new_tag.returnPressed.connect(lambda: self._add_typed_tag(widget))
+        widget.task_list.itemChanged.connect(
+            lambda entry: self._on_item_changed(widget, entry)
+        )
+        widget.add_button.clicked.connect(lambda *args: self._add_typed_task(widget))
+        widget.new_task.returnPressed.connect(lambda: self._add_typed_task(widget))
 
         return widget
 
     def get_ui_settings(self, widget, items=None):
-        # keep a name that was typed but not yet added with the button
-        self._add_typed_tag(widget)
-
-        if not widget.tags_dirty:
+        self._add_typed_task(widget)
+        # if nothing was touched, keep each item's own selection
+        if not widget._changed:
             return {}
-
-        checked = []
-        for row in range(widget.tag_list.count()):
-            entry = widget.tag_list.item(row)
-            if entry.checkState() == QtCore.Qt.Checked:
-                checked.append(entry.text())
-        return {"Tags": checked}
+        return {
+            "task_id": widget.selected_id,
+            "task_name": widget.selected_name,
+        }
 
     def set_ui_settings(self, widget, tasks_settings, items=None):
-        tag_sets = [set(s.get("Tags") or []) for s in tasks_settings]
-        common = set.intersection(*tag_sets) if tag_sets else set()
-        every = set.union(*tag_sets) if tag_sets else set()
+        # the Asset ID is only known here, so the list is filled here
+        asset_id = tasks_settings[0].get("Asset ID") if tasks_settings else 0
+        self._load_tasks(widget, asset_id)
 
-        widget.tag_list.blockSignals(True)
+        selections = {
+            (s.get("task_id") or 0, (s.get("task_name") or "").strip())
+            for s in tasks_settings
+        }
+        # show nothing as checked if the selected items disagree
+        task_id, name = selections.pop() if len(selections) == 1 else (0, "")
+
+        widget._updating = True
         try:
-            for row in range(widget.tag_list.count()):
-                widget.tag_list.item(row).setCheckState(QtCore.Qt.Unchecked)
-            # includes new tags that don't exist in the database yet
-            for name in sorted(every):
-                entry = self._find_tag_row(widget, name) or self._add_tag_row(
-                    widget, name, checked=False
-                )
-                if name in common:
-                    entry.setCheckState(QtCore.Qt.Checked)
+            entry = None
+            if task_id:
+                entry = self._find_row_by_id(widget, task_id)
+            elif name:
+                # a new task which has not been created yet
+                entry = self._find_row_by_name(widget, name)
+                if entry is None:
+                    entry = self._add_task_row(widget, name, 0, name)
+            self._check_only(widget, entry)
         finally:
-            widget.tag_list.blockSignals(False)
+            widget._updating = False
 
-        widget.new_tag.clear()
-        widget.tags_dirty = False
-        if common != every:
-            widget.hint.setText(
-                "The selected templates have different tags. Only shared tags "
-                "are checked, and any change replaces the tags on all of them."
-            )
-        else:
-            widget.hint.setText("New tags are created when you publish.")
+        widget._changed = False
+        widget.new_task.clear()
 
-    def _find_tag_row(self, widget, name):
-        for row in range(widget.tag_list.count()):
-            entry = widget.tag_list.item(row)
-            if entry.text().lower() == name.lower():
+    def _load_tasks(self, widget, asset_id):
+        asset = None
+        tasks = []
+        message = "New tasks are created when you publish."
+
+        try:
+            if not asset_id:
+                message = "Set 'Asset ID' in this plugin's settings."
+            else:
+                asset = self._find_asset(asset_id)
+                if not asset:
+                    message = "No Asset found with ID %s." % asset_id
+                else:
+                    tasks = self.parent.shotgun.find(
+                        "Task",
+                        [["entity", "is", {"type": "Asset", "id": asset["id"]}]],
+                        ["content"],
+                        order=[{"field_name": "content", "direction": "asc"}],
+                    )
+        except Exception as e:
+            asset = None
+            message = "Could not load tasks: %s" % e
+            self.logger.warning(message)
+
+        widget._updating = True
+        try:
+            widget.task_list.clear()
+            for task in tasks:
+                self._add_task_row(widget, task["content"], task["id"], task["content"])
+        finally:
+            widget._updating = False
+
+        widget.title.setText(
+            "Task for %s" % asset["code"] if asset else "Task"
+        )
+        widget.hint.setText(message)
+        widget.new_task.setEnabled(bool(asset))
+        widget.add_button.setEnabled(bool(asset))
+
+    def _add_task_row(self, widget, label, task_id, name):
+        entry = QtGui.QListWidgetItem(label)
+        entry.setFlags(entry.flags() | QtCore.Qt.ItemIsUserCheckable)
+        entry.setCheckState(QtCore.Qt.Unchecked)
+        entry.setData(QtCore.Qt.UserRole, task_id)
+        entry.setData(QtCore.Qt.UserRole + 1, name)
+        widget.task_list.addItem(entry)
+        return entry
+
+    def _find_row_by_id(self, widget, task_id):
+        for row in range(widget.task_list.count()):
+            entry = widget.task_list.item(row)
+            if entry.data(QtCore.Qt.UserRole) == task_id:
                 return entry
         return None
 
-    def _add_tag_row(self, widget, name, checked):
-        entry = QtGui.QListWidgetItem(name)
-        entry.setFlags(entry.flags() | QtCore.Qt.ItemIsUserCheckable)
-        entry.setCheckState(QtCore.Qt.Checked if checked else QtCore.Qt.Unchecked)
-        widget.tag_list.addItem(entry)
-        return entry
+    def _find_row_by_name(self, widget, name):
+        for row in range(widget.task_list.count()):
+            entry = widget.task_list.item(row)
+            if entry.data(QtCore.Qt.UserRole + 1).lower() == name.lower():
+                return entry
+        return None
 
-    def _add_typed_tag(self, widget):
-        name = widget.new_tag.text().strip()
+    def _check_only(self, widget, checked_entry):
+        """
+        Checks the given row (or none) and records it as the selection.
+        Callers must set widget._updating first.
+        """
+        checked_row = -1
+        if checked_entry is not None:
+            checked_row = widget.task_list.row(checked_entry)
+
+        for row in range(widget.task_list.count()):
+            state = QtCore.Qt.Checked if row == checked_row else QtCore.Qt.Unchecked
+            widget.task_list.item(row).setCheckState(state)
+
+        if checked_entry is None:
+            widget.selected_id = 0
+            widget.selected_name = ""
+        else:
+            widget.selected_id = checked_entry.data(QtCore.Qt.UserRole)
+            widget.selected_name = checked_entry.data(QtCore.Qt.UserRole + 1)
+            widget.task_list.scrollToItem(checked_entry)
+
+    def _on_item_changed(self, widget, changed_item):
+        if widget._updating:
+            return
+
+        widget._updating = True
+        try:
+            checked = changed_item.checkState() == QtCore.Qt.Checked
+            self._check_only(widget, changed_item if checked else None)
+            widget._changed = True
+        finally:
+            widget._updating = False
+
+    def _add_typed_task(self, widget):
+        name = widget.new_task.text().strip()
         if not name:
             return
 
-        entry = self._find_tag_row(widget, name)
-        if entry is None:
-            entry = self._add_tag_row(widget, name, checked=False)
-        entry.setCheckState(QtCore.Qt.Checked)
-        widget.tag_list.scrollToItem(entry)
-        widget.new_tag.clear()
-        widget.tags_dirty = True
+        widget._updating = True
+        try:
+            entry = self._find_row_by_name(widget, name)
+            if entry is None:
+                entry = self._add_task_row(widget, name, 0, name)
+            self._check_only(widget, entry)
+            widget._changed = True
+        finally:
+            widget._updating = False
+
+        widget.new_task.clear()
 
     # ------------------------------------------------------------- publish
 
@@ -191,26 +278,76 @@ class HarmonyTemplatePublishPlugin(HookBaseClass):
         if not os.listdir(source):
             raise Exception("Template folder is empty: %s" % source)
 
-        self._prepare(settings, item)
-        self.logger.info(
-            "Will publish version %s to: %s"
-            % (item.properties["publish_version"], item.properties["publish_path"])
-        )
+        has_asset_task = any(self._selected_task(settings))
+        target_context = item.context
+
+        if has_asset_task:
+            task_context = self._task_context(settings, create=False)
+            if task_context is None:
+                # Path can't be resolved until the new task is created at publish time
+                self.logger.info(
+                    "Task '%s' will be created on publish."
+                    % self._selected_task(settings)[1]
+                )
+                return True
+            target_context = task_context
+
+        self._prepare(settings, item, target_context, is_asset_task=has_asset_task)
+        self.logger.info("Will publish to: %s" % item.properties["publish_path"])
         return True
 
     def publish(self, settings, item):
-        # resolve again in case anything changed since validation
-        self._prepare(settings, item)
+        original_context = item.context
+        has_asset_task = any(self._selected_task(settings))
+        publish_context = original_context
 
-        # resolve tags before copying, so a permissions error leaves no files
-        tags = self._resolve_tags(settings["Tags"].value or [])
-        item.properties["publish_fields"] = {"tags": tags} if tags else {}
+        if has_asset_task:
+            publish_context = self._task_context(settings, create=True)
+            if publish_context.task:
+                self.parent.sgtk.create_filesystem_structure(
+                    "Task", publish_context.task["id"]
+                )
 
-        super(HarmonyTemplatePublishPlugin, self).publish(settings, item)
+        # Resolve paths using publish_context without mutating original_context
+        self._prepare(settings, item, publish_context, is_asset_task=has_asset_task)
 
-    def _prepare(self, settings, item):
+        # Temporarily bind publish_context during base publish registration, then restore
+        # original_context so the source shot/item context is never mangled.
+        item.context = publish_context
+        try:
+            super(HarmonyTemplatePublishPlugin, self).publish(settings, item)
+        finally:
+            item.context = original_context
+
+    def _resolve_template(self, settings, is_asset_task):
+        """
+        Resolves the target SGTK template for this publish.
+        Uses 'harmony_asset_tpl_publish' when publishing to an Asset task.
+        """
+        if is_asset_task:
+            asset_template = self.parent.engine.get_template_by_name(
+                ASSET_TPL_PUBLISH_TEMPLATE
+            )
+            if asset_template:
+                return asset_template
+            self.logger.warning(
+                "Template '%s' not found; falling back to 'Publish Template' setting."
+                % ASSET_TPL_PUBLISH_TEMPLATE
+            )
+
+        template_name = settings["Publish Template"].value
+        if not template_name:
+            return None
+
+        template = self.parent.engine.get_template_by_name(template_name)
+        if not template:
+            raise Exception("Publish template '%s' not found." % template_name)
+        return template
+
+    def _prepare(self, settings, item, target_context, is_asset_task=False):
         """
         Sets the properties the base file publisher reads when registering.
+        Does not mutate item.context.
         """
         source = os.path.normpath(item.properties["tpl_source_path"])
         folder_name = os.path.basename(source)
@@ -218,70 +355,85 @@ class HarmonyTemplatePublishPlugin(HookBaseClass):
         item.properties["path"] = _to_storage_root_path(source, self.parent.sgtk)
         item.properties["publish_name"] = folder_name
 
-        version = self._next_version(item, folder_name)
         publish_path = item.properties["path"]
+        template = self._resolve_template(settings, is_asset_task)
 
-        template_name = settings["Publish Template"].value
-        if template_name:
-            template = self.parent.engine.get_template_by_name(template_name)
-            if not template:
-                raise Exception("Publish template '%s' not found." % template_name)
-
-            fields = self._context_fields(item.context, template)
+        if template:
+            fields = self._context_fields(target_context, template)
             fields["tpl_name"] = os.path.splitext(folder_name)[0]
-            fields["version"] = version
             publish_path = template.apply_fields(fields)
 
-            # skip over folders left on disk without a matching publish
-            while os.path.exists(publish_path):
-                if "version" not in template.keys:
-                    raise Exception("Already exists: %s" % publish_path)
-                version += 1
-                fields["version"] = version
-                publish_path = template.apply_fields(fields)
+            if os.path.exists(publish_path):
+                raise Exception("Already exists: %s" % publish_path)
 
-        item.properties["publish_version"] = version
         item.properties["publish_path"] = publish_path
 
     def _context_fields(self, context, template):
         try:
-            return context.as_template_fields(template, validate=True)
+            fields = context.as_template_fields(template)
         except sgtk.TankError:
             entity = context.task or context.entity or context.project
             self.parent.sgtk.create_filesystem_structure(entity["type"], entity["id"])
-            return context.as_template_fields(template, validate=True)
+            fields = context.as_template_fields(template)
 
-    def _next_version(self, item, publish_name):
-        context = item.context
-        publishes = self.parent.shotgun.find(
-            "PublishedFile",
-            [
-                ["project", "is", context.project],
-                ["entity", "is", context.entity or context.project],
-                ["name", "is", publish_name],
-                [
-                    "published_file_type.PublishedFileType.code",
-                    "is",
-                    item.properties["publish_type"],
-                ],
-            ],
-            ["version_number"],
+        # A task with no pipeline step may get no folder from the schema, so
+        # Toolkit can't read {Task} from disk. Use the task name instead, with
+        # the same character cleanup Toolkit applies to folder names.
+        if context.task and "Task" in template.keys and not fields.get("Task"):
+            fields["Task"] = re.sub(r"[^\w\.-]", "-", context.task["name"])
+
+        return fields
+
+    def _selected_task(self, settings):
+        task_id = settings["task_id"].value or 0
+        name = (settings["task_name"].value or "").strip()
+        return task_id, name
+
+    def _find_asset(self, asset_id):
+        return self.parent.shotgun.find_one(
+            "Asset", [["id", "is", asset_id]], ["code", "project"]
         )
-        return max([p.get("version_number") or 0 for p in publishes] + [0]) + 1
 
-    def _resolve_tags(self, names):
+    def _task_context(self, settings, create):
         """
-        Turns tag names into Tag entity links, creating any that don't exist.
+        Returns the context of the selected Task under the configured Asset. A
+        new task is created if "create" is True, otherwise None is returned.
         """
         shotgun = self.parent.shotgun
-        links = []
-        for name in names:
-            tag = shotgun.find_one("Tag", [["name", "is", name]])
-            if not tag:
-                self.logger.info("Creating tag: %s" % name)
-                tag = shotgun.create("Tag", {"name": name, "sg_subtag": "VFX"})
-            links.append({"type": "Tag", "id": tag["id"]})
-        return links
+        task_id, name = self._selected_task(settings)
+        asset_id = settings["Asset ID"].value
+
+        asset = self._find_asset(asset_id) if asset_id else None
+        if not asset:
+            raise Exception("No Asset found for 'Asset ID': %s" % asset_id)
+        asset_link = {"type": "Asset", "id": asset["id"]}
+
+        filters = [["entity", "is", asset_link]]
+        if task_id:
+            filters.append(["id", "is", task_id])
+        else:
+            filters.append(["content", "is", name])
+        task = shotgun.find_one("Task", filters)
+
+        if not task:
+            if task_id:
+                raise Exception(
+                    "Task '%s' is no longer on Asset %s." % (name, asset["code"])
+                )
+            if not create:
+                return None
+            self.logger.info("Creating task: %s" % name)
+            task = shotgun.create(
+                "Task",
+                {
+                    "content": name,
+                    "entity": asset_link,
+                    "project": asset["project"],
+                    "sg_status_list": "na",
+                },
+            )
+
+        return self.parent.sgtk.context_from_entity("Task", task["id"])
 
     # The base publisher copies single files. A .tpl is a folder, so override
     # both of its copy entry points (which one runs depends on the version).
